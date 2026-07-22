@@ -143,12 +143,18 @@ Add-Content -Path $LogFile -Value "=========================================="
 
 $ScanRoots   = @($UserLocalAppData, $UserAppData)
 $TargetFiles = @("History", "places.sqlite", "History.db")
+$PackagesDir = "$UserLocalAppData\Packages"
 
 foreach ($root in $ScanRoots) {
     if (-not (Test-Path $root)) { continue }
     foreach ($targetName in $TargetFiles) {
         $candidates = Get-ChildItem -Path $root -Recurse -Depth 5 -Filter $targetName -ErrorAction SilentlyContinue
         foreach ($f in $candidates) {
+            # Skip the Packages subtree here — it's scanned separately below as
+            # Part 2b, one root per package, so each Store/UWP app keeps its own
+            # identity instead of collapsing into a generic "Packages" bucket.
+            if ($f.FullName.StartsWith($PackagesDir, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+
             # Skip known browsers already captured in Part 1
             $isKnown = $false
             foreach ($knownBase in $KnownBasePaths) {
@@ -175,6 +181,51 @@ foreach ($root in $ScanRoots) {
                 Add-Content -Path $LogFile -Value "[COLLECTED]  $browserName (Unknown) | $($f.FullName) | Size: $size"
             } catch {
                 Add-Content -Path $LogFile -Value "[ERROR]      $($f.FullName) | Copy failed"
+            }
+        }
+    }
+}
+
+# --- Part 2b: unknown packaged (Store/UWP) browsers under AppData\Local\Packages ---
+# Windows Store/UWP apps run in their own isolated "package" folder under
+# AppData\Local\Packages\<PackageFamilyName>\..., the Windows equivalent of
+# macOS App Sandbox Containers. Real example that motivated this: DuckDuckGo's
+# Windows build is a Store app whose history lives at
+# Packages\DuckDuckGo.DesktopBrowser_<id>\LocalState\DDGWebView\Default\History
+# — a standard Chromium-schema History file, fully collectible, but without
+# per-package handling every packaged app's match got merged into one generic
+# "Packages (Unknown)" bucket. Confirmed with real test data: DuckDuckGo,
+# Microsoft.MicrosoftOfficeHub, MicrosoftWindows.Client.CBS, and
+# MicrosoftWindows.Client.WebExperience (each embedding Edge WebView2) all
+# collapsed into that one bucket before this fix. Each package is scanned as
+# its own root so matches nest under Packages\<PackageFamilyName>\... in the
+# output, exactly mirroring mac_browser.sh's Part 2b for Containers.
+Add-Content -Path $LogFile -Value ""
+Add-Content -Path $LogFile -Value "=========================================="
+Add-Content -Path $LogFile -Value "  Part 2b: Unknown Packaged (Store/UWP) Browsers"
+Add-Content -Path $LogFile -Value "=========================================="
+
+if (Test-Path $PackagesDir) {
+    Get-ChildItem -Path $PackagesDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $PackageFamilyName = $_.Name
+        $PackageRoot        = $_.FullName
+        foreach ($targetName in $TargetFiles) {
+            $candidates = Get-ChildItem -Path $PackageRoot -Recurse -Depth 5 -Filter $targetName -ErrorAction SilentlyContinue
+            foreach ($f in $candidates) {
+                if (-not (Test-IsSQLite $f.FullName)) { continue }
+
+                $relative = $f.FullName.Substring($PackageRoot.Length).TrimStart('\')
+                $relDir   = Split-Path $relative -Parent
+                $destPath = Join-Path $OutputDir "Packages\$PackageFamilyName\$relDir"
+                New-Item -ItemType Directory -Path $destPath -Force | Out-Null
+                $destFile = Join-Path $destPath $f.Name
+                try {
+                    Copy-Item -Path $f.FullName -Destination $destFile -Force -ErrorAction Stop
+                    $size = "{0:N0} bytes" -f $f.Length
+                    Add-Content -Path $LogFile -Value "[COLLECTED]  $PackageFamilyName (Unknown, Packaged) | $($f.FullName) | Size: $size"
+                } catch {
+                    Add-Content -Path $LogFile -Value "[ERROR]      $($f.FullName) | Copy failed"
+                }
             }
         }
     }

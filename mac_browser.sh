@@ -85,6 +85,30 @@ else
     echo "[NOT FOUND]  Safari | Downloads.plist | $SAFARI_DOWNLOADS" >> "$LOG_FILE"
 fi
 
+# DuckDuckGo (App Sandbox browser — history lives under Containers, not
+# Application Support directly, and the file is named Database.sqlite, not
+# History/places.sqlite/History.db)
+DDG_BASE="$USER_HOME/Library/Containers/com.duckduckgo.macos.browser/Data/Library/Application Support"
+if [ -d "$DDG_BASE" ]; then
+    DDG_FILES=$(find "$DDG_BASE" -maxdepth 2 -name "Database.sqlite" 2>/dev/null)
+    if [ -n "$DDG_FILES" ]; then
+        DEST="$OUTPUT_DIR/DuckDuckGo/Default"
+        mkdir -p "$DEST"
+        echo "$DDG_FILES" | while read -r f; do
+            if cp "$f" "$DEST/" 2>/dev/null; then
+                SIZE=$(du -sh "$f" 2>/dev/null | cut -f1)
+                echo "[COLLECTED]  DuckDuckGo | Profile: Default | $f | Size: $SIZE" >> "$LOG_FILE"
+            else
+                echo "[ERROR]      DuckDuckGo | Profile: Default | $f | Copy failed" >> "$LOG_FILE"
+            fi
+        done
+    else
+        echo "[EMPTY]      DuckDuckGo | No history files found in $DDG_BASE" >> "$LOG_FILE"
+    fi
+else
+    echo "[NOT FOUND]  DuckDuckGo | Path: $DDG_BASE" >> "$LOG_FILE"
+fi
+
 # --- Part 2: Unknown/new browsers in Application Support ---
 echo "" >> "$LOG_FILE"
 echo "==========================================" >> "$LOG_FILE"
@@ -105,7 +129,7 @@ KNOWN_PATHS=(
 EXCLUDE=$(IFS='|'; echo "${KNOWN_PATHS[*]}")
 
 find "$USER_HOME/Library/Application Support" \
-    -maxdepth 4 \
+    -maxdepth 5 \
     \( -name "History" -o -name "places.sqlite" -o -name "History.db" \) \
     2>/dev/null \
     | grep -vE "($EXCLUDE)" \
@@ -122,6 +146,39 @@ find "$USER_HOME/Library/Application Support" \
             fi
         fi
     done
+
+# --- Part 2b: unknown sandboxed browsers under ~/Library/Containers ---
+# App Sandbox apps (like DuckDuckGo) store their real data under
+# Containers/<bundle-id>/Data/Library/Application Support, not directly under
+# Application Support, so Part 2 above never sees them. Each container is
+# scanned with the same target filenames + SQLite header check as Part 2;
+# already-known containers (DuckDuckGo) are skipped since they're already
+# collected above.
+CONTAINERS_BASE="$USER_HOME/Library/Containers"
+if [ -d "$CONTAINERS_BASE" ]; then
+    for CONTAINER_APPSUPPORT in "$CONTAINERS_BASE"/*/Data/Library/Application\ Support; do
+        [ -d "$CONTAINER_APPSUPPORT" ] || continue
+        BUNDLE_ID=$(basename "$(dirname "$(dirname "$(dirname "$CONTAINER_APPSUPPORT")")")")
+        [ "$BUNDLE_ID" = "com.duckduckgo.macos.browser" ] && continue
+
+        find "$CONTAINER_APPSUPPORT" \
+            -maxdepth 5 \
+            \( -name "History" -o -name "places.sqlite" -o -name "History.db" \) \
+            2>/dev/null \
+            | while read -r f; do
+                if file "$f" 2>/dev/null | grep -qi "sqlite"; then
+                    REL_DIR=$(dirname "$f" | sed "s|$CONTAINER_APPSUPPORT/||")
+                    mkdir -p "$OUTPUT_DIR/Containers/$BUNDLE_ID/$REL_DIR"
+                    if cp "$f" "$OUTPUT_DIR/Containers/$BUNDLE_ID/$REL_DIR/" 2>/dev/null; then
+                        SIZE=$(du -sh "$f" 2>/dev/null | cut -f1)
+                        echo "[COLLECTED]  $BUNDLE_ID (Unknown, Sandboxed) | $f | Size: $SIZE" >> "$LOG_FILE"
+                    else
+                        echo "[ERROR]      $f | Copy failed" >> "$LOG_FILE"
+                    fi
+                fi
+            done
+    done
+fi
 
 # --- Collection Summary ---
 echo "" >> "$LOG_FILE"

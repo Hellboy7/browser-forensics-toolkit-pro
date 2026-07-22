@@ -370,7 +370,7 @@ def query_downloads_safari(plist_path):
 # ---------------------------------------------------------------------------
 
 def detect_db_type(filename):
-    """Returns 'chromium', 'firefox', 'safari', 'safari_downloads', or None."""
+    """Returns 'chromium', 'firefox', 'safari', 'safari_downloads', 'unsupported', or None."""
     name = os.path.basename(filename)
     if name == "History":
         return "chromium"
@@ -380,6 +380,12 @@ def detect_db_type(filename):
         return "safari"
     if name == "Downloads.plist":
         return "safari_downloads"
+    if name == "Database.sqlite":
+        # DuckDuckGo's Core Data history store (see mac_browser.sh /
+        # collector/scan_darwin.go). Schema isn't supported here yet — flagged
+        # as 'unsupported' so it's surfaced to the analyst instead of silently
+        # vanishing (the file itself is still collected untouched either way).
+        return "unsupported"
     return None
 
 
@@ -392,7 +398,24 @@ def walk_folder(input_dir):
     Yields (browser, profile, file_path, db_type) for each recognized file.
     browser = first directory component under input_dir
     profile = parent directory of the file
+
+    Exception: per-app-isolation catches (see mac_browser.sh /
+    collector/scan_darwin.go / collector/scan_windows.go / win_browser.ps1)
+    are nested one level deeper, since the collectors preserve full
+    container/package paths to avoid different apps' same-named subfolders
+    colliding:
+      - macOS App Sandbox:      Containers/<bundle-id>/<app-internal-path>/<profile>/<file>
+      - Windows Store/UWP:      Packages/<PackageFamilyName>/<app-internal-path>/<profile>/<file>
+    Using the literal "Containers"/"Packages" folder name as the browser
+    would re-introduce that same collision one layer up (in the Excel
+    output) — confirmed with real Windows test data where DuckDuckGo,
+    Microsoft.MicrosoftOfficeHub, MicrosoftWindows.Client.CBS, and
+    MicrosoftWindows.Client.WebExperience all collapsed into one generic
+    "Packages" browser before this fix — so the bundle id / package family
+    name is used as the browser identity instead.
     """
+    GROUPED_PREFIXES = ("Containers", "Packages")
+
     input_dir = os.path.abspath(input_dir)
     for dirpath, dirnames, filenames in os.walk(input_dir):
         # Skip the excel output folder
@@ -404,8 +427,12 @@ def walk_folder(input_dir):
         if not parts:
             continue
 
-        browser = parts[0]
-        profile = parts[-1] if len(parts) > 1 else parts[0]
+        if parts[0] in GROUPED_PREFIXES and len(parts) > 1:
+            browser = parts[1]
+            profile = parts[-1] if len(parts) > 2 else parts[1]
+        else:
+            browser = parts[0]
+            profile = parts[-1] if len(parts) > 1 else parts[0]
 
         for fname in filenames:
             db_type = detect_db_type(fname)
@@ -580,7 +607,7 @@ def _classify_fill(line):
         return _FILL_GREEN
     if s.startswith("[ERROR]") or "ATTENTION" in s:
         return _FILL_RED
-    if s.startswith("[NOT FOUND]") or s.startswith("[EMPTY]"):
+    if s.startswith("[NOT FOUND]") or s.startswith("[EMPTY]") or s.startswith("[SKIPPED]"):
         return _FILL_ORANGE
     return None
 
@@ -683,9 +710,15 @@ def main():
     browser_data = defaultdict(lambda: defaultdict(lambda: {"history": [], "downloads": []}))
 
     errors    = []
+    skipped   = []
     collected = 0
 
     for browser, profile, file_path, db_type in walk_folder(input_dir):
+        if db_type == "unsupported":
+            skipped.append((browser, profile, file_path))
+            log(f"  [SKIPPED] {browser} / {profile} — {os.path.basename(file_path)} "
+                f"(collected but schema not supported yet — needs manual review)")
+            continue
         try:
             if db_type == "chromium":
                 hist  = query_history_chromium(file_path)
@@ -725,7 +758,7 @@ def main():
             log(f"          {e}")
             log(f"          To inspect manually: sqlite3 \"{file_path}\"")
 
-    if not browser_data and not errors:
+    if not browser_data and not errors and not skipped:
         log("\nNo browser database files found in the input folder.")
         sys.exit(0)
 
@@ -779,7 +812,12 @@ def main():
             log(f"    Reason : {reason}")
             log(f"    Inspect: sqlite3 \"{path}\"")
     else:
-        log("[✓] All files extracted successfully.")
+        log("[✓] All supported files extracted successfully.")
+    if skipped:
+        log(f"NOTE — {len(skipped)} file(s) collected but not extracted (unsupported format, needs manual review):")
+        for browser, profile, path in skipped:
+            log(f"  {browser} / {profile} — {path}")
+            log(f"    Inspect manually: sqlite3 \"{path}\"")
     log(f"Output folder: {output_dir}")
     log("=" * 50)
 
